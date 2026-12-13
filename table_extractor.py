@@ -1,6 +1,6 @@
 # مستخرج الجداول — Table Extractor
 # Sarki Data Extraction System
-# Version 4.2
+# Version 4.3
 # Developer: R.A.S
 # Date: 2026
 #
@@ -24,6 +24,11 @@
 #   • الملف النهائي بقى نسخة من ملف المراجعة نفسه بعد ما تراجعه وتعدّل فيه،
 #     مش من بيانات البرنامج — فأي تعديل تعمله في الإكسل بيتحفظ زي ما هو.
 #     (متنساش تحفظ في إكسل قبل ما تضغط «نعم».)
+
+# الجديد في 4.3:
+#   • أعمدة الساعات بقت بتتحفظ وقت زي ما هي مكتوبة (٨:٣٠)، مش رقم 830.
+#   • لو كلمة «إجازة» اتكررت في عمود أرقام (زي الخصم)، بتظهر ملاحظة في
+#     شيت «مراجعة» عشان تراجعها، بدل ما تعدّي من غير ما حد ياخد باله.
 
 import time, io, os, sys, re, json, threading, traceback, subprocess, shutil
 import unicodedata, datetime
@@ -119,7 +124,7 @@ except ImportError:
 # ─────────────────────────────────────────────────────────────────────────────
 
 APP_TITLE       = "مستخرج الجداول"
-APP_VERSION     = "4.2"
+APP_VERSION     = "4.3"
 MODEL_DEFAULT   = "gemini-flash-latest"
 PDF_DPI         = 250
 IMG_MAX_PX      = 1600
@@ -766,6 +771,7 @@ KIND_LABEL = {
     "value_missing": "قيمة ناقصة", "disagree": "اختلاف قراءتين",
     "no_text": "بدون نص", "no_grid": "بدون جدول", "unclear": "غير واضح",
     "empty_rows": "صفوف فاضية", "manual_ok": "تصدير بتأكيد",
+    "leave_spread": "إجازة في عمود أرقام",
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -878,7 +884,7 @@ class ExcelExporter:
 
     # ── تحويل القيمة لنوعها الحقيقي ─────────────────────────────────────────
     @staticmethod
-    def typed_value(v):
+    def typed_value(v, col: str = ""):
         if v is None:
             return None
         if isinstance(v, (datetime.date, datetime.datetime)):
@@ -886,6 +892,8 @@ class ExcelExporter:
         s = norm(v)
         if not s:
             return None
+        if is_time_col(col) and is_time_like(s):      # 4.3: الساعات تفضل وقت
+            return as_time_text(s)
         d = parse_date(s)
         if d is not None:
             return d
@@ -897,10 +905,12 @@ class ExcelExporter:
         return str(v).strip()
 
     @staticmethod
-    def column_format(values):
+    def column_format(values, col: str = ""):
         vs = [norm(v) for v in values if norm(v)]
         if not vs:
             return None
+        if is_time_col(col) and any(is_time_like(v) for v in vs):   # 4.3
+            return "@"
         if all(parse_date(v) is not None for v in vs):
             return "DD-MMM-YY"
         nums = [to_number(v) for v in vs]
@@ -939,14 +949,14 @@ class ExcelExporter:
                     cols = sh["cols"]
                     rows = sh["rows"]
                     df = pd.DataFrame(
-                        [{c: self.typed_value(r.get(c)) for c in cols} for r in rows],
+                        [{c: self.typed_value(r.get(c), c) for c in cols} for r in rows],
                         columns=cols)
                     name = (sh.get("name") or f"جدول{si + 1}")[:31]
                     df.to_excel(writer, index=False, sheet_name=name)
                     ws = writer.sheets[name]
                     ws.sheet_view.rightToLeft = True
 
-                    fmts = {j + 1: self.column_format([r.get(c) for r in rows])
+                    fmts = {j + 1: self.column_format([r.get(c) for r in rows], c)
                             for j, c in enumerate(cols)}
                     max_row, max_col = df.shape
                     for ri, row_cells in enumerate(ws.iter_rows(), 1):
@@ -1051,6 +1061,67 @@ def _safe_sheet_name(path: str, n: int) -> str:
     stem = Path(path).stem
     stem = re.sub(r"[\[\]:*?/\\]", "_", stem).strip() or f"جدول{n}"
     return stem[:31]
+
+
+# ── مساعدات 4.3: الوقت وكلمة «إجازة» ────────────────────────────────────────
+
+_TIME_COL_HINTS = ("ساع", "وقت", "توقيت", "time")
+_NUM_COL_HINTS  = ("خصم", "وزن", "سعر", "مبلغ", "قيمة", "كمية", "اجمالي", "إجمالي",
+                   "رصيد", "discount", "weight", "price", "amount", "total")
+_TIME_RE = re.compile(r"^(\d{1,2})\s*[:.,]\s*(\d{2})$")
+
+
+def is_time_col(col) -> bool:
+    c = norm(col).lower()
+    return any(h in c for h in _TIME_COL_HINTS)
+
+
+def is_time_like(v) -> bool:
+    return bool(_TIME_RE.match(norm(v)))
+
+
+def as_time_text(v) -> str:
+    """«8,30» أو «٨:٣٠» → «8:30». بيرجع النص الأصلي لو مش وقت معقول."""
+    m = _TIME_RE.match(norm(v))
+    if not m:
+        return str(v).strip()
+    h, mi = int(m.group(1)), int(m.group(2))
+    if h > 23 or mi > 59:
+        return str(v).strip()
+    return "%d:%02d" % (h, mi)
+
+
+def _norm_ar(s) -> str:
+    """توحيد الهمزات والتاء المربوطة عشان المقارنة بالكلمة."""
+    s = norm(s)
+    for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ة", "ه"), ("ى", "ي")):
+        s = s.replace(a, b)
+    return s
+
+
+def is_leave(v) -> bool:
+    s = _norm_ar(v)
+    return bool(s) and s.startswith("اجاز")
+
+
+def check_leave_spread(sh) -> List[Dict]:
+    """كلمة «إجازة» جوّه عمود أرقام (الخصم، الوزن…) → ملاحظة للمراجعة."""
+    out = []
+    for ci, c in enumerate(sh.get("cols") or []):
+        if not any(h in norm(c).lower() for h in _NUM_COL_HINTS):
+            continue
+        for i, r in enumerate(sh.get("rows") or []):
+            v = r.get(c)
+            if is_leave(v):
+                out.append({
+                    "file": "", "sheet": sh.get("name", ""), "page": "",
+                    "loc": _loc(ci, [i]), "kind": "leave_spread",
+                    "out": str(v).strip(), "src": "",
+                    "msg": "الخلية فيها كلمة «إجازة» في عمود أرقام — غالبًا اتكررت "
+                           "من العمود اللي جنبها. راجع الورقة.",
+                    "sev": "warning",
+                })
+    return out
 
 
 def _loc(col_idx: int, rows: List[int]) -> str:
@@ -1190,6 +1261,11 @@ def run_extraction(paths: List[str], out_path: str, api_key: str = "",
 
     if not sheets or not any(s["rows"] for s in sheets):
         return {"status": "error", "message": "لم يتم استخراج أي صف", "conflicts": 0}
+
+    for sh in sheets:                       # 4.3: «إجازة» في عمود أرقام
+        for item in check_leave_spread(sh):
+            counts["warning"] = counts.get("warning", 0) + 1
+            review_rows.append(item)
 
     n_rows = sum(len(s["rows"]) for s in sheets)
     summary = ("فروق جوهرية: %d · ملاحظات: %d · صفحات غير متحقق منها: %d · صفوف: %d"

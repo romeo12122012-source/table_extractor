@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# Generated workbooks and source documents
+*.xlsx
+*.xls
+*.pdf
+
+# Local
+.env
+*.log
